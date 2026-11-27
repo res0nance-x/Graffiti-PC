@@ -1,10 +1,8 @@
 package r3.gui
 
-import r3.content.BinaryContent
-import r3.content.Content
 import r3.encryption.EncryptedSource
 import r3.hash.hash256
-import r3.http.HandlerFactory
+import r3.http.PackViewer
 import r3.http.WebServer
 import r3.io.log
 import r3.math.EncryptedSequence
@@ -57,20 +55,30 @@ object DesktopPackManager {
 				throw IllegalArgumentException("INVALID_PASSWORD")
 			}
 		}
-		return openPackInstance(pack, "PackViewer - $fileName")
+		return openPackInstance(
+			pack = pack,
+			title = "PackViewer - $fileName",
+			packName = fileName,
+			initialPath = PackViewer.VIEWER_PATH
+		)
 	}
 
 	fun openPackInstance(
 		pack: Pack,
-		title: String = "PackViewer"
+		title: String = "PackViewer",
+		packName: String = title,
+		initialPath: String = "/"
 	): Pair<String, Int> {
 		val sessionId = UUID.randomUUID().toString()
 		val tmpDir = File(System.getProperty("java.io.tmpdir"))
 		val webserver = WebServer("localhost", 0, tmpDir)
-		webserver.handlers.add(HandlerFactory.createLogRouter())
-		webserver.handlers.add(HandlerFactory.createWelcomeHandler())
-		webserver.handlers.add(HandlerFactory.createPackHandler(pack))
-		webserver.handlers.add(HandlerFactory.createPackHandler(getDefaultTemplatePack()))
+		webserver.handlers.addAll(
+			PackViewer.createHandlers(
+				pack = pack,
+				packName = packName,
+				loose = true
+			)
+		)
 
 		webserver.start(0, true)
 		val port = webserver.listeningPort
@@ -79,7 +87,7 @@ object DesktopPackManager {
 
 		thread(name = "PackViewer-$sessionId", isDaemon = true) {
 			try {
-				val url = "http://localhost:$port/"
+				val url = "http://localhost:$port$initialPath"
 				log("Opening PackViewer window at $url")
 				WebView(false).use { wv ->
 					wv.setTitle(title)
@@ -140,32 +148,6 @@ object DesktopPackManager {
 			}
 		} catch (e: Exception) {
 			null
-		}
-	}
-
-	private fun getDefaultTemplatePack(): Pack {
-		return try {
-			val file = NativeResources.webDir.resolve("playlist/index.html")
-			if (file.exists()) {
-				val bytes = file.readBytes()
-				val pack = RAMPack(listOf<Content>(BinaryContent(bytes, "index.html", "html")))
-				pack
-			} else {
-				val resourcePath = "playlist/index.html"
-				val stream = Thread.currentThread().contextClassLoader?.getResourceAsStream(resourcePath)
-					?: ClassLoader.getSystemResourceAsStream(resourcePath)
-					?: Thread.currentThread().contextClassLoader?.getResourceAsStream("web/$resourcePath")
-					?: ClassLoader.getSystemResourceAsStream("web/$resourcePath")
-				val bytes = stream?.use { it.readBytes() }
-				if (bytes != null) {
-					val pack = RAMPack(listOf<Content>(BinaryContent(bytes, "index.html", "html")))
-					pack
-				} else {
-					RAMPack(emptyList())
-				}
-			}
-		} catch (e: Exception) {
-			RAMPack(emptyList())
 		}
 	}
 

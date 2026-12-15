@@ -8,9 +8,16 @@ import r3.http.HandlerFactory
 import r3.http.RequestLogRouter
 import r3.http.WebServer
 import r3.key.Key128
+import r3.org.json.JSONObject
 import r3.pke.name
 import java.awt.Toolkit
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.CountDownLatch
+import kotlin.concurrent.thread
 
 fun main(args: Array<String>) {
 	cli(args)
@@ -21,7 +28,7 @@ fun cli(args: Array<String>) {
 	val dirIdx = args.indexOf("--dir")
 	val dir = if (dirIdx >= 0 && dirIdx + 1 < args.size) File(args[dirIdx + 1])
 	else {
-		System.err.println("Usage: graffiti --dir <storage-dir> [--port <http-port>] [--p2p-port <p2p-port>] [--allow-internet] [--server-only] [--relay] [--bridge] [--quota <quota-mb>] [--debug]"); return
+		System.err.println("Usage: graffiti --dir <storage-dir> [--port <http-port>] [--p2p-port <p2p-port>] [--api-token <token>] [--headless] [--allow-internet] [--server-only] [--relay] [--bridge] [--quota <quota-mb>] [--debug]"); return
 	}
 	val debug = "--debug" in args
 	if (debug) {
@@ -29,12 +36,15 @@ fun cli(args: Array<String>) {
 	}
 	val allowInternet = "--allow-internet" in args
 	val serverOnly = "--server-only" in args
+	val headless = "--headless" in args
 	val relay = "--relay" in args
 	val bridge = "--bridge" in args
 	val portIdx = args.indexOf("--port")
 	val httpPort = if (portIdx >= 0 && portIdx + 1 < args.size) args[portIdx + 1].toIntOrNull() ?: 0 else 0
 	val p2pPortIdx = args.indexOf("--p2p-port")
 	val p2pPort = if (p2pPortIdx >= 0 && p2pPortIdx + 1 < args.size) args[p2pPortIdx + 1].toIntOrNull() else null
+	val apiTokenIdx = args.indexOf("--api-token")
+	val apiToken = if (apiTokenIdx >= 0 && apiTokenIdx + 1 < args.size) args[apiTokenIdx + 1].takeIf { it.isNotBlank() } else null
 	val quotaIdx = args.indexOf("--quota")
 	val quotaMb = if (quotaIdx >= 0 && quotaIdx + 1 < args.size) args[quotaIdx + 1].toLongOrNull() else null
 	val relayMaxSizeIdx = args.indexOf("--relay-max-size")
@@ -50,9 +60,11 @@ fun cli(args: Array<String>) {
 		p2p.autoDownloadThresholdBytes = autoDownloadMb * 1024 * 1024L
 	}
 	val soundDebouncer = SoundDebouncer()
-	p2p.addOnMessageReceivedListener { key ->
-		soundDebouncer.tryTrigger {
-			Toolkit.getDefaultToolkit().beep()
+	if (!headless) {
+		p2p.addOnMessageReceivedListener { key ->
+			soundDebouncer.tryTrigger {
+				Toolkit.getDefaultToolkit().beep()
+			}
 		}
 	}
 	if (quotaMb != null) {
@@ -84,7 +96,8 @@ fun cli(args: Array<String>) {
 		p2p.tmpDir
 	)
 	val startupKey = Key128.randomKey()
-	val authHandler = HandlerFactory.createAuthHandler(startupKey)
+	val apiTokens = if (apiToken != null) setOf(apiToken) else emptySet()
+	val authHandler = HandlerFactory.createAuthHandler(startupKey, apiTokens = apiTokens)
 	webserver.handlers.add(HandlerFactory.createHostOriginHandler())
 	webserver.handlers.add(authHandler)
 	webserver.handlers.add(RequestLogRouter(errorsOnly = true))
@@ -146,48 +159,112 @@ fun cli(args: Array<String>) {
 		}
 	}
 	webserver.handlers.add(api)
+	webserver.webSocketListeners.add(api.eventHub)
 	webserver.tempFileManagerFactory = CustomTempFileManagerFactory { p2p.tmpDir }
 
 	webserver.start(0, true)
 	val actualHttpPort = webserver.myServerSocket.localPort
-	val url = "http://localhost:$actualHttpPort/$startupKey"
-	val isWindows = System.getProperty("os.name").lowercase().contains("win")
-	var useBrowserFallback = !isWindows
-
-	if (isWindows) {
-		try {
-			WebView(true).use { webView ->
-				webView
-					.setTitle("Graffiti")
-					.setIcon(NativeResources.webDir.resolve("favicon.ico"))
-					.setSize(1200, 800)
-					.also { if (!allowInternet) it.init(networkGuardScript()) }
-					.navigate(url)
-					.run()
-			}
-		} catch (t: Throwable) {
-			System.err.println("Could not open custom webview: ${t.message}")
-			useBrowserFallback = true
-		}
+	val currentPid = ProcessHandle.current().pid()
+	val effectiveToken = apiToken ?: authHandler.authSecret.arr.toHexString()
+	val apiFile = File(dir, "api.json")
+	apiFile.writeText(
+		JSONObject()
+			.put("port", actualHttpPort)
+			.put("url", "http://localhost:$actualHttpPort")
+			.put("wsUrl", "ws://localhost:$actualHttpPort/api/events")
+			.put("token", effectiveToken)
+			.put("pid", currentPid)
+			.toString(2) + "\n"
+	)
+	runCatching {
+		Files.setPosixFilePermissions(apiFile.toPath(), PosixFilePermissions.fromString("rw-------"))
 	}
 
-	if (useBrowserFallback) {
-		println("Opening browser at $url")
-		try {
-			if (java.awt.Desktop.isDesktopSupported() && java.awt.Desktop.getDesktop()
-					.isSupported(java.awt.Desktop.Action.BROWSE)
-			) {
-				java.awt.Desktop.getDesktop().browse(java.net.URI(url))
-			} else {
+	val stopLatch = CountDownLatch(1)
+	var cleanedUp = false
+	val cleanupLock = Any()
+	val cleanup: () -> Unit = {
+		synchronized(cleanupLock) {
+			if (!cleanedUp) {
+				cleanedUp = true
+				runCatching {
+					if (apiFile.exists()) {
+						val filePid = runCatching { JSONObject(apiFile.readText()).optLong("pid", -1L) }.getOrDefault(-1L)
+						if (filePid == currentPid || filePid == -1L) {
+							apiFile.delete()
+						}
+					}
+				}
+				runCatching { webserver.stop() }
+				runCatching { p2p.stopTCPServer() }
+			}
+		}
+	}
+	val shutdownHook = Thread {
+		stopLatch.countDown()
+		cleanup()
+	}
+	Runtime.getRuntime().addShutdownHook(shutdownHook)
+
+	try {
+		if (headless) {
+			println("Graffiti API listening on http://localhost:$actualHttpPort (ws://localhost:$actualHttpPort/api/events)")
+			println("Discovery file: ${apiFile.absolutePath}")
+			println("Press Enter or Ctrl+C to stop...")
+			thread(isDaemon = true, name = "Graffiti-Stdin-Waiter") {
+				runCatching {
+					val line = BufferedReader(InputStreamReader(System.`in`)).readLine()
+					if (line != null) {
+						stopLatch.countDown()
+					}
+				}
+			}
+			stopLatch.await()
+			return
+		}
+
+		val url = "http://localhost:$actualHttpPort/$startupKey"
+		val isWindows = System.getProperty("os.name").lowercase().contains("win")
+		var useBrowserFallback = !isWindows
+
+		if (isWindows) {
+			try {
+				WebView(true).use { webView ->
+					webView
+						.setTitle("Graffiti")
+						.setIcon(NativeResources.webDir.resolve("favicon.ico"))
+						.setSize(1200, 800)
+						.also { if (!allowInternet) it.init(networkGuardScript()) }
+						.navigate(url)
+						.run()
+				}
+			} catch (t: Throwable) {
+				System.err.println("Could not open custom webview: ${t.message}")
+				useBrowserFallback = true
+			}
+		}
+
+		if (useBrowserFallback) {
+			println("Opening browser at $url")
+			try {
+				if (java.awt.Desktop.isDesktopSupported() && java.awt.Desktop.getDesktop()
+						.isSupported(java.awt.Desktop.Action.BROWSE)
+				) {
+					java.awt.Desktop.getDesktop().browse(java.net.URI(url))
+				} else {
+					System.err.println("Please open the following URL in your browser: $url")
+				}
+			} catch (e: Exception) {
+				System.err.println("Failed to open browser automatically: ${e.message}")
 				System.err.println("Please open the following URL in your browser: $url")
 			}
-		} catch (e: Exception) {
-			System.err.println("Failed to open browser automatically: ${e.message}")
-			System.err.println("Please open the following URL in your browser: $url")
+			println("Press Enter to stop the server...")
+			readlnOrNull()
+			println("Stopping server...")
 		}
-		println("Press Enter to stop the server...")
-		readlnOrNull()
-		println("Stopping server...")
+	} finally {
+		runCatching { Runtime.getRuntime().removeShutdownHook(shutdownHook) }
+		cleanup()
 	}
 }
 

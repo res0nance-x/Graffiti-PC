@@ -1,5 +1,6 @@
 package r3.gui
 
+import com.sun.jna.CallbackReference
 import com.sun.jna.Native
 import com.sun.jna.NativeLibrary
 import com.sun.jna.Pointer
@@ -7,6 +8,7 @@ import com.sun.jna.platform.win32.Kernel32
 import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef
 import com.sun.jna.platform.win32.WinUser
+import com.sun.jna.win32.StdCallLibrary
 import r3.gui.WebView.Companion.WM_SETICON
 import java.io.File
 
@@ -25,6 +27,10 @@ class WebView(
 		?: error("webview_create failed (check webview.dll and the installed WebView2 runtime)")
 	private val bindCallbacks = mutableMapOf<String, WebViewLib.BindFn>()
 	private val dispatchCallbacks = mutableSetOf<WebViewLib.DispatchFn>()
+	private var wndProcCallback: WndProcCallback? = null
+	private var originalWndProc: Pointer? = null
+	private var subclassedHwnd: WinDef.HWND? = null
+	private var placementSaver: ((WinDef.HWND) -> Unit)? = null
 
 	/**
 	 * Sets the window title.
@@ -39,6 +45,41 @@ class WebView(
 	 */
 	fun setSize(width: Int, height: Int, hint: SizeHint = SizeHint.NONE): WebView {
 		library.webview_set_size(requireHandle(), width, height, hint.nativeValue)
+		return this
+	}
+
+	/**
+	 * Restores the saved Win32 `WINDOWPLACEMENT` for [key] (falling back to
+	 * [defaultWidth] x [defaultHeight]) and subclasses the window's `WndProc` in-JVM
+	 * to save placement on `WM_CLOSE` and `WM_EXITSIZEMOVE`.
+	 *
+	 * Should be called before `init()` / `navigate()` / `run()`.
+	 */
+	fun restoreAndTrackPlacement(
+		store: WindowPlacementStore?,
+		key: String,
+		defaultWidth: Int,
+		defaultHeight: Int,
+	): WebView {
+		if (store == null) {
+			return setSize(defaultWidth, defaultHeight)
+		}
+		val hwndPtr = library.webview_get_window(requireHandle())
+		if (hwndPtr == null) {
+			return setSize(defaultWidth, defaultHeight)
+		}
+		val hwnd = WinDef.HWND(hwndPtr)
+		val saved = runCatching { store.load(key) }.getOrNull()
+		if (saved != null) {
+			// Move the still-hidden window so setSize()'s SWP_NOMOVE keeps the saved origin.
+			runCatching { store.prePosition(hwnd, saved) }
+		}
+		// Must run so webview.dll marks m_is_size_set = true and cancels dispatch_size_default().
+		setSize(defaultWidth, defaultHeight)
+		if (saved != null) {
+			runCatching { store.apply(hwnd, saved) }
+		}
+		installWndProcHook(hwnd) { h -> store.save(key, h) }
 		return this
 	}
 
@@ -196,11 +237,87 @@ class WebView(
 	override fun close() {
 		val currentHandle = handle ?: return
 		handle = null
+		removeWndProcHook(saveFirst = true)
 		bindCallbacks.clear()
 		synchronized(dispatchCallbacks) {
 			dispatchCallbacks.clear()
 		}
 		library.webview_destroy(currentHandle)
+	}
+
+	private fun installWndProcHook(hwnd: WinDef.HWND, onSave: (WinDef.HWND) -> Unit) {
+		if (wndProcCallback != null) return
+		val origValue = User32.INSTANCE.GetWindowLongPtr(hwnd, WinUser.GWL_WNDPROC).toLong()
+		if (origValue == 0L) return
+		val origPtr = Pointer.createConstant(origValue)
+		val cb = object : WndProcCallback {
+			override fun callback(
+				hwnd: WinDef.HWND,
+				msg: Int,
+				wParam: WinDef.WPARAM,
+				lParam: WinDef.LPARAM,
+			): WinDef.LRESULT {
+				val prev = originalWndProc ?: origPtr
+				return try {
+					when (msg) {
+						WinUser.WM_CLOSE, WM_EXITSIZEMOVE -> {
+							runCatching { placementSaver?.invoke(hwnd) }
+						}
+						WinUser.WM_DESTROY -> {
+							removeWndProcHook(saveFirst = false)
+						}
+					}
+					User32.INSTANCE.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+				} catch (_: Throwable) {
+					User32.INSTANCE.CallWindowProc(prev, hwnd, msg, wParam, lParam)
+				}
+			}
+		}
+		val newProcPtr = CallbackReference.getFunctionPointer(cb) ?: return
+		originalWndProc = origPtr
+		subclassedHwnd = hwnd
+		placementSaver = onSave
+		wndProcCallback = cb
+		val installed = User32.INSTANCE.SetWindowLongPtr(hwnd, WinUser.GWL_WNDPROC, newProcPtr)
+		if (installed == null || Pointer.nativeValue(installed) == 0L) {
+			originalWndProc = null
+			subclassedHwnd = null
+			placementSaver = null
+			wndProcCallback = null
+		}
+	}
+
+	private fun removeWndProcHook(saveFirst: Boolean) {
+		val hwnd = subclassedHwnd
+		val prev = originalWndProc
+		val saver = placementSaver
+		if (saveFirst && hwnd != null && saver != null) {
+			runCatching {
+				if (User32.INSTANCE.IsWindow(hwnd)) {
+					saver(hwnd)
+				}
+			}
+		}
+		if (hwnd != null && prev != null) {
+			runCatching {
+				if (User32.INSTANCE.IsWindow(hwnd)) {
+					User32.INSTANCE.SetWindowLongPtr(hwnd, WinUser.GWL_WNDPROC, prev)
+				}
+			}
+		}
+		subclassedHwnd = null
+		originalWndProc = null
+		placementSaver = null
+		wndProcCallback = null
+	}
+
+	private interface WndProcCallback : StdCallLibrary.StdCallCallback {
+		fun callback(
+			hwnd: WinDef.HWND,
+			msg: Int,
+			wParam: WinDef.WPARAM,
+			lParam: WinDef.LPARAM,
+		): WinDef.LRESULT
 	}
 
 	private fun requireHandle(): Pointer = handle ?: error("gui.WebView has already been closed")
@@ -234,6 +351,9 @@ class WebView(
 
 		// WM_SETICON is absent from JNA platform's WinUser in 5.x
 		private const val WM_SETICON: Int = 0x0080
+
+		// WM_EXITSIZEMOVE is absent from JNA platform's WinUser in 5.x
+		private const val WM_EXITSIZEMOVE: Int = 0x0232
 		private fun jsonString(value: String): String {
 			return buildString(value.length + 2) {
 				append('"')

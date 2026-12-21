@@ -102,6 +102,8 @@ fun cli(args: Array<String>) {
 	webserver.handlers.add(authHandler)
 	webserver.handlers.add(RequestLogRouter(errorsOnly = true))
 	webserver.handlers.add(HandlerFactory.createFileHandler(NativeResources.webDir))
+	val windowPlacementStore = WindowPlacementStore(dir)
+	DesktopPackManager.windowPlacementStore = windowPlacementStore
 	val api = GraffitiAPI(
 		p2p,
 		{ json ->
@@ -233,7 +235,7 @@ fun cli(args: Array<String>) {
 					webView
 						.setTitle("Graffiti")
 						.setIcon(NativeResources.webDir.resolve("favicon.ico"))
-						.setSize(1200, 800)
+						.restoreAndTrackPlacement(windowPlacementStore, WindowPlacementStore.KEY_MAIN, 1200, 800)
 						.also { if (!allowInternet) it.init(networkGuardScript()) }
 						.navigate(url)
 						.run()

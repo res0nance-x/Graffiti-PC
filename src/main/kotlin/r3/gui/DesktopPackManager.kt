@@ -19,6 +19,9 @@ object DesktopPackManager {
 	private val activePackServers = ConcurrentHashMap<String, WebServer>()
 	private val activePacks = ConcurrentHashMap<String, Pack>()
 
+	@Volatile
+	var windowPlacementStore: WindowPlacementStore? = null
+
 	fun openPack(
 		source: r3.source.Source,
 		fileName: String,
@@ -92,7 +95,7 @@ object DesktopPackManager {
 				WebView(false).use { wv ->
 					wv.setTitle(title)
 						.setIcon(NativeResources.webDir.resolve("favicon.ico"))
-						.setSize(1024, 768)
+						.restoreAndTrackPlacement(windowPlacementStore, WindowPlacementStore.KEY_PACK_VIEWER, 1024, 768)
 						.init(packGuardScript())
 						.navigate(url)
 						.run()

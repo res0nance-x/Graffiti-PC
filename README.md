@@ -64,7 +64,7 @@ graph TD
 
     subgraph PCApp ["3a. Graffiti PC (Desktop / Windows)"]
         GraffitiPC["Graffiti PC (Desktop Application)<br/>Launcher, Native WebView, Desktop Pack Manager"]:::app
-        JNA["JNA & JNA Platform 5.14.0"]:::ext
+        JNA["JNA & JNA Platform 5.19.1"]:::ext
         NativeBin["Native Binaries (lib/)<br/>WebView2Loader.dll, webview.dll, FileSelector.exe"]:::ext
         
         GraffitiCore -->|Gradle includeBuild| GraffitiPC
@@ -124,13 +124,13 @@ graph TD
 A standalone Windows desktop application packaged as an app-image using `jpackage`.
 
 * **External Maven Dependencies**:
-  * `net.java.dev.jna:jna:5.14.0` (Java Native Access)
-  * `net.java.dev.jna:jna-platform:5.14.0` (Windows Win32 platform bindings)
+  * `net.java.dev.jna:jna:5.19.1` (Java Native Access)
+  * `net.java.dev.jna:jna-platform:5.19.1` (Windows Win32 platform bindings)
 * **Native Binaries & Bundled Libraries**:
   * `WebView2Loader.dll`: Microsoft Edge WebView2 runtime loader.
   * `webview.dll`: Native C/C++ WebView wrapper.
   * `FileSelector.exe`: Native Windows file picker helper.
-  * `jna-5.18.1.jar` and `jna-platform-5.18.1.jar`: Bundled local JNA fallback jars.
+  * `jna-5.19.1.jar` and `jna-platform-5.19.1.jar`: Bundled local JNA fallback jars.
 * **Asset Integration**:
   * Gradle task `copyWeb` copies `../GraffitiCore/src/main/resources/web` into `build/libs/web` so the embedded local server can serve it to WebView2.
 

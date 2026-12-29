@@ -1,5 +1,7 @@
 package r3.gui
 
+import r3.content.BinaryContent
+import r3.content.Content
 import r3.encryption.EncryptedSource
 import r3.hash.hash256
 import r3.http.PackViewer
@@ -66,6 +68,17 @@ object DesktopPackManager {
 		)
 	}
 
+	private fun loadViewerContent(): Content {
+		val webFile = NativeResources.webDir.resolve("playlist/index.html")
+		if (webFile.isFile) {
+			return BinaryContent(webFile.readBytes(), "index.html", "html")
+		}
+		DesktopPackManager::class.java.classLoader
+			?.getResourceAsStream("web/playlist/index.html")
+			?.use { return BinaryContent(it.readBytes(), "index.html", "html") }
+		return PackViewer.loadViewerContent()
+	}
+
 	fun openPackInstance(
 		pack: Pack,
 		title: String = "PackViewer",
@@ -79,7 +92,8 @@ object DesktopPackManager {
 			PackViewer.createHandlers(
 				pack = pack,
 				packName = packName,
-				loose = true
+				loose = true,
+				viewerContentProvider = { loadViewerContent() }
 			)
 		)
 
